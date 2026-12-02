@@ -5,7 +5,7 @@ import csv
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -14,7 +14,7 @@ from matplotlib.lines import Line2D
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QDoubleValidator, QFont
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QRadioButton, QComboBox, QDoubleSpinBox, QFileDialog,
     QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QDialog, QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
@@ -336,7 +336,10 @@ class ComparePanel(QWidget):
         layout.addWidget(self.hover_label)
 
     # ------------------------------------------------------------------ #
-    def set_state(self, data: NcorrData, frame: NcorrFrame, proc: Optional[Processed]) -> None:
+    def set_state(self, data: Optional[NcorrData], frame: Optional[NcorrFrame],
+                  proc: Optional[Processed]) -> None:
+        if frame is not self.frame:  # different file / frame: force a full rebuild
+            self._key = None
         self.data, self.frame, self.proc = data, frame, proc
         self.refresh()
 
@@ -351,6 +354,15 @@ class ComparePanel(QWidget):
         if self.data is None or self.frame is None:
             self.fig.clear()
             self.axes = None
+            self.ims = []
+            self.band_lines = []
+            self.raw = self.cor = None
+            self._key = None
+            for w in (self.lo_edit, self.hi_edit):
+                w.clear()
+            self.raw_stats.setText("-")
+            self.cor_stats.setText("-")
+            self.hover_label.setText(NO_HOVER)
             self.canvas.draw_idle()
             return
         self.raw, self.cor = self._arrays()
@@ -396,6 +408,7 @@ class ComparePanel(QWidget):
         sync = self.sync_chk.isChecked()
         lo, hi = finite_range(self.raw, self.cor)
         self.fig.clear()
+        self.fig.suptitle(self.data.path.name, fontsize=10)
         ax_r, ax_c = self.fig.subplots(1, 2, sharex=True, sharey=True)
         self.axes = (ax_r, ax_c)
         self.ims = []
@@ -491,6 +504,7 @@ class ComparePanel(QWidget):
 DATASET_COLORS = ("#0072B2", "#D55E00", "#009E73")
 RADIUS_STYLES = ("-", "--", ":")
 RADIUS_STYLE_NAMES = ("solid", "dashed", "dotted")
+MAX_FILES = 3
 DEFAULT_RADII = (10, 18, 25)
 TABLE_HEADERS = ("Dataset / Subset Radius", "Strain Radius", "Eyy_nom",
                  "K (top-3 near-edge)", "K (peak, \u03b8 = 90\u00b0)",
@@ -510,13 +524,15 @@ HIGHLIGHT_BG = QColor("#fff3b0")
 class KirschPanel(QWidget):
     """Eyy / Eyy_nom vs r/a for up to 3 datasets x 3 strain radii vs Kirsch Formula (3)."""
 
-    def __init__(self) -> None:
+    def __init__(self, load_cb: Callable[[int], None],
+                 clear_cb: Callable[[int], None]) -> None:
         super().__init__()
-        self.main_data: Optional[NcorrData] = None
-        self.main_frame_idx = 0
+        # The three dataset slots are shared with the main window (load / clear callbacks).
+        self._load_cb, self._clear_cb = load_cb, clear_cb
+        self.slots: list[Optional[NcorrData]] = [None, None, None]
+        self.frame_idxs: list[int] = [0, 0, 0]
         self.params: Optional[Params] = None
         self._param_sig: tuple = ()
-        self.extra: list[Optional[NcorrData]] = [None, None]  # slots 2 and 3
         self._cache: dict[int, dict] = {}
         self._dirty = True
         self._timer = QTimer(self)
@@ -549,8 +565,8 @@ class KirschPanel(QWidget):
             if i > 0:
                 load = QPushButton("Load...")
                 clear = QPushButton("Clear")
-                load.clicked.connect(lambda _c=False, k=i: self._load_slot(k))
-                clear.clicked.connect(lambda _c=False, k=i: self._clear_slot(k))
+                load.clicked.connect(lambda _c=False, k=i: self._load_cb(k))
+                clear.clicked.connect(lambda _c=False, k=i: self._clear_cb(k))
                 self.load_btns[i], self.clear_btns[i] = load, clear
                 grid.addWidget(load, i, 2)
                 grid.addWidget(clear, i, 3)
@@ -623,12 +639,17 @@ class KirschPanel(QWidget):
     # State
     # ------------------------------------------------------------------ #
     def _slot_data(self, i: int) -> Optional[NcorrData]:
-        return self.main_data if i == 0 else self.extra[i - 1]
+        return self.slots[i]
 
-    def set_state(self, data: Optional[NcorrData], frame_idx: int,
+    def set_state(self, slots: list[Optional[NcorrData]], frame_idxs: list[int],
                   params: Optional[Params]) -> None:
-        """Called by the main window after every (re)calculation."""
-        self.main_data, self.main_frame_idx, self.params = data, frame_idx, params
+        """Called by the main window after every (re)calculation / file change."""
+        for i in range(3):
+            if slots[i] is not self.slots[i]:  # loaded / replaced / cleared
+                self._cache.pop(i, None)
+                if slots[i] is not None:
+                    self.vis_chks[i].setChecked(True)
+        self.slots, self.frame_idxs, self.params = list(slots), list(frame_idxs), params
         self._param_sig = () if params is None else tuple(
             v for k, v in asdict(params).items() if k != "strain_radius")
         self._dirty = True
@@ -642,32 +663,6 @@ class KirschPanel(QWidget):
         if self._dirty:
             self.refresh()
 
-    def _load_slot(self, i: int) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, f"Open Ncorr .mat file for Dataset {i + 1}", str(default_data_dir()),
-            "MATLAB files (*.mat);;All files (*)")
-        if not path:
-            return
-        try:
-            data = load_ncorr_mat(path)
-        except NcorrLoadError as exc:
-            QMessageBox.critical(self, "Cannot load file", str(exc))
-            return
-        except Exception as exc:  # unexpected: report instead of crashing the GUI
-            QMessageBox.critical(
-                self, "Unexpected error",
-                f"Failed to read '{Path(path).name}':\n{type(exc).__name__}: {exc}")
-            return
-        self.extra[i - 1] = data
-        self._cache.pop(i, None)
-        self.vis_chks[i].setChecked(True)
-        self.refresh()
-
-    def _clear_slot(self, i: int) -> None:
-        self.extra[i - 1] = None
-        self._cache.pop(i, None)
-        self.refresh()
-
     def _on_visibility_changed(self, _checked: bool) -> None:
         self._draw_plot()
 
@@ -677,7 +672,7 @@ class KirschPanel(QWidget):
     def refresh(self) -> None:
         self._timer.stop()
         self._dirty = False
-        if self.main_data is not None and self.params is not None:
+        if self.params is not None and any(d is not None for d in self.slots):
             radii = [s.value() for s in self.radius_spins]
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
@@ -696,7 +691,7 @@ class KirschPanel(QWidget):
         if data is None:
             self._cache.pop(i, None)
             return
-        fi = min(self.main_frame_idx, data.n_frames - 1)
+        fi = min(self.frame_idxs[i], data.n_frames - 1)
         frame = data.frames[fi]
         sig = (id(data), fi, self._param_sig)
         entry = self._cache.get(i)
@@ -848,9 +843,10 @@ class KirschPanel(QWidget):
 
     # ------------------------------------------------------------------ #
     def export_csv(self) -> None:
-        if self.main_data is None:
+        first = next((d for d in self.slots if d is not None), None)
+        if first is None:
             return
-        base = default_data_dir() / (self.main_data.path.stem + "_kirsch_matrix.csv")
+        base = default_data_dir() / (first.path.stem + "_kirsch_matrix.csv")
         path, _ = QFileDialog.getSaveFileName(
             self, "Export 3x3 Matrix CSV", str(base), "CSV files (*.csv)")
         if not path:
@@ -936,29 +932,58 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("DIC Ncorr Post-Processor")
         self.resize(1500, 1000)
-        self.data: Optional[NcorrData] = None
-        self.frame_idx = 0
-        self.proc: Optional[Processed] = None
+        # Up to MAX_FILES loaded .mat files; one of them is 'active' (shown on Tab 1,
+        # described by the metadata / diagnostics, used by Verify and Export).
+        self.slots: list[Optional[NcorrData]] = [None] * MAX_FILES
+        self.frame_idxs: list[int] = [0] * MAX_FILES
+        self.proc: Optional[Processed] = None  # result for the active file
+        self.active = 0
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(150)
         self._timer.timeout.connect(self.recalculate)
 
-        open_btn = QPushButton("Open .mat File...")
-        open_btn.clicked.connect(self.open_file_dialog)
-        self.file_label = QLabel("No file loaded.")
         self.frame_combo = QComboBox()
         self.frame_combo.currentIndexChanged.connect(self.on_frame_changed)
         self.frame_label = QLabel("Frame:")
         self.frame_label.setVisible(False)
         self.frame_combo.setVisible(False)
 
+        files_box = QGroupBox("Loaded .mat files (up to 3) - select one to view on Tab 1")
+        fgrid = QGridLayout(files_box)
+        fgrid.setVerticalSpacing(2)
+        self.slot_group = QButtonGroup(self)
+        self.slot_radios: list[QRadioButton] = []
+        self.slot_file_labels: list[QLabel] = []
+        self.slot_load_btns: list[QPushButton] = []
+        self.slot_clear_btns: list[QPushButton] = []
+        for i in range(MAX_FILES):
+            radio = QRadioButton(f"File {i + 1}")
+            radio.setStyleSheet(f"QRadioButton {{ color: {DATASET_COLORS[i]}; font-weight: bold; }}")
+            radio.setToolTip("Show this file's original and improved images on Tab 1.")
+            self.slot_group.addButton(radio, i)
+            lab = QLabel()
+            lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            load = QPushButton("Load...")
+            clear = QPushButton("Clear")
+            load.clicked.connect(lambda _c=False, k=i: self.open_slot_dialog(k))
+            clear.clicked.connect(lambda _c=False, k=i: self.clear_slot(k))
+            self.slot_radios.append(radio)
+            self.slot_file_labels.append(lab)
+            self.slot_load_btns.append(load)
+            self.slot_clear_btns.append(clear)
+            fgrid.addWidget(radio, i, 0)
+            fgrid.addWidget(lab, i, 1)
+            fgrid.addWidget(load, i, 2)
+            fgrid.addWidget(clear, i, 3)
+        fgrid.setColumnStretch(1, 1)
+        self.slot_group.idToggled.connect(self._on_slot_selected)
+        fgrid.addWidget(self.frame_label, 0, 4, Qt.AlignRight)
+        fgrid.addWidget(self.frame_combo, 0, 5)
+
         top = QHBoxLayout()
-        top.addWidget(open_btn)
-        top.addWidget(self.file_label, 1)
-        top.addWidget(self.frame_label)
-        top.addWidget(self.frame_combo)
+        top.addWidget(files_box, 1)
 
         self.meta_labels: dict[str, QLabel] = {}
         meta_box = QGroupBox("File metadata")
@@ -982,9 +1007,9 @@ class MainWindow(QMainWindow):
         info_row.addWidget(self._build_workflow_box(), 1)
 
         self.compare_panel = ComparePanel()
-        self.kirsch_panel = KirschPanel()
+        self.kirsch_panel = KirschPanel(self.open_slot_dialog, self.clear_slot)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.compare_panel, "Side-by-Side Comparison")
+        self.tabs.addTab(self.compare_panel, "Original vs. Improved Images")
         self.tabs.addTab(self.kirsch_panel, "Kirsch Profile")
 
         right_col = QVBoxLayout()
@@ -998,6 +1023,7 @@ class MainWindow(QMainWindow):
         lay.addLayout(right_col, 1)
         self.setCentralWidget(central)
         self._set_controls_enabled(False)
+        self._update_slot_widgets()
 
     # ------------------------------------------------------------------ #
     def _build_controls(self) -> QWidget:
@@ -1182,6 +1208,14 @@ class MainWindow(QMainWindow):
             width_mm=self.load_spins["W"].value(), thickness_mm=self.load_spins["t"].value())
 
     @property
+    def data(self) -> Optional[NcorrData]:
+        return self.slots[self.active]
+
+    @property
+    def frame_idx(self) -> int:
+        return self.frame_idxs[self.active]
+
+    @property
     def frame(self) -> NcorrFrame:
         return self.data.frames[self.frame_idx]
 
@@ -1191,18 +1225,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ #
     def recalculate(self) -> None:
-        if self.data is None:
-            return
+        """Recompute the active file's improved images and refresh both tabs."""
         self._timer.stop()
-        try:
-            self.proc = process_frame(self.data, self.frame, self._params())
-        except CorrectionError as exc:
+        if self.data is None:
             self.proc = None
-            self.diag_label.setText(f"<span style='color:#b00000'>{exc}</span>")
+            self.diag_label.setText("-")
+            self.compare_panel.set_state(None, None, None)
         else:
-            self.diag_label.setText(self._diag_text(self.proc))
-        self.compare_panel.set_state(self.data, self.frame, self.proc)
-        self.kirsch_panel.set_state(self.data, self.frame_idx, self._params())
+            try:
+                self.proc = process_frame(self.data, self.frame, self._params())
+            except CorrectionError as exc:
+                self.proc = None
+                self.diag_label.setText(f"<span style='color:#b00000'>{exc}</span>")
+            else:
+                self.diag_label.setText(self._diag_text(self.proc))
+            self.compare_panel.set_state(self.data, self.frame, self.proc)
+        self.kirsch_panel.set_state(self.slots, self.frame_idxs, self._params())
 
     def _diag_text(self, proc: Processed) -> str:
         f = proc.correction.fit
@@ -1270,14 +1308,95 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Export", "Written:\n" + "\n".join(str(w) for w in written))
 
     # ------------------------------------------------------------------ #
-    def open_file_dialog(self) -> None:
+    def open_slot_dialog(self, slot: int) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open Ncorr .mat file", str(default_data_dir()),
+            self, f"Open Ncorr .mat file for File {slot + 1}", str(default_data_dir()),
             "MATLAB files (*.mat);;All files (*)")
         if path:
-            self.load_file(path)
+            self.load_file(path, slot)
 
-    def load_file(self, path: str) -> bool:
+    def clear_slot(self, slot: int) -> None:
+        if self.slots[slot] is None:
+            return
+        self.slots[slot] = None
+        self.frame_idxs[slot] = 0
+        if self.active == slot:
+            self.active = next((i for i, d in enumerate(self.slots) if d is not None), 0)
+        self._after_slots_changed()
+
+    def _on_slot_selected(self, slot: int, checked: bool) -> None:
+        if not checked or slot == self.active:
+            return
+        self.active = slot
+        self._after_slots_changed(reload_radius=False)
+
+    def _update_slot_widgets(self) -> None:
+        self.slot_group.blockSignals(True)
+        for i in range(MAX_FILES):
+            data = self.slots[i]
+            self.slot_radios[i].setEnabled(data is not None)
+            self.slot_radios[i].setChecked(i == self.active and data is not None)
+            self.slot_clear_btns[i].setEnabled(data is not None)
+            self.slot_load_btns[i].setText("Load..." if data is None else "Replace...")
+            lab = self.slot_file_labels[i]
+            if data is None:
+                lab.setText("(empty)")
+                lab.setStyleSheet("color: #888888;")
+                lab.setToolTip("")
+            else:
+                lab.setText(str(data.path))
+                lab.setStyleSheet("")
+                lab.setToolTip(str(data.path))
+        self.slot_group.blockSignals(False)
+
+    def _update_metadata(self) -> None:
+        m = self.meta_labels
+        data = self.data
+        if data is None:
+            for lab in m.values():
+                lab.setText("-")
+            self.frame_label.setVisible(False)
+            self.frame_combo.setVisible(False)
+            return
+        h, w = data.shape
+        m["MAT format"].setText(f"{data.mat_version}, root '{data.root_name}'")
+        m["Grid size (h x w)"].setText(f"{h} x {w}")
+        m["Subset spacing"].setText(str(data.spacing))
+        m["Subset radius"].setText(str(data.subset_radius))
+        m["pixtounits"].setText(f"{data.pixtounits:g}")
+        m["Units"].setText(data.units)
+        m["Grid step"].setText(f"{data.grid_step:g} {data.units}")
+        m["Strain radius"].setText(
+            "n/a" if data.strain_radius is None else str(data.strain_radius))
+        m["Frames"].setText(str(data.n_frames))
+        m["Valid ROI points"].setText(str(int(self.frame.roi.sum())))
+
+        self.frame_combo.blockSignals(True)
+        self.frame_combo.clear()
+        self.frame_combo.addItems([str(i + 1) for i in range(data.n_frames)])
+        self.frame_combo.setCurrentIndex(self.frame_idx)
+        self.frame_combo.blockSignals(False)
+        multi = data.n_frames > 1
+        self.frame_label.setVisible(multi)
+        self.frame_combo.setVisible(multi)
+
+    def _after_slots_changed(self, reload_radius: bool = True) -> None:
+        """Refresh widgets and recompute immediately after a load / replace / clear / switch."""
+        data = self.data
+        self._update_slot_widgets()
+        self._update_metadata()
+        if data is not None and reload_radius and data.strain_radius:
+            self.radius_spin.blockSignals(True)
+            self.radius_spin.setValue(int(data.strain_radius))
+            self.radius_spin.blockSignals(False)
+        self._set_controls_enabled(data is not None)
+        self.verify_btn.setEnabled(data is not None and data.has_strains)
+        self.recalculate()
+
+    def load_file(self, path: str, slot: Optional[int] = None) -> bool:
+        """Load a file into `slot` (default: first empty slot, else File 1)."""
+        if slot is None:
+            slot = next((i for i, d in enumerate(self.slots) if d is None), 0)
         try:
             data = load_ncorr_mat(path)
         except NcorrLoadError as exc:
@@ -1289,47 +1408,18 @@ class MainWindow(QMainWindow):
                 f"Failed to read '{Path(path).name}':\n{type(exc).__name__}: {exc}")
             return False
 
-        self.data = data
-        self.file_label.setText(str(data.path))
-        h, w = data.shape
-        m = self.meta_labels
-        m["MAT format"].setText(f"{data.mat_version}, root '{data.root_name}'")
-        m["Grid size (h x w)"].setText(f"{h} x {w}")
-        m["Subset spacing"].setText(str(data.spacing))
-        m["Subset radius"].setText(str(data.subset_radius))
-        m["pixtounits"].setText(f"{data.pixtounits:g}")
-        m["Units"].setText(data.units)
-        m["Grid step"].setText(f"{data.grid_step:g} {data.units}")
-        m["Strain radius"].setText(
-            "n/a" if data.strain_radius is None else str(data.strain_radius))
-        m["Frames"].setText(str(data.n_frames))
-
-        self.frame_combo.blockSignals(True)
-        self.frame_combo.clear()
-        self.frame_combo.addItems([str(i + 1) for i in range(data.n_frames)])
-        self.frame_combo.blockSignals(False)
-        multi = data.n_frames > 1
-        self.frame_label.setVisible(multi)
-        self.frame_combo.setVisible(multi)
-
-        if data.strain_radius:
-            self.radius_spin.blockSignals(True)
-            self.radius_spin.setValue(int(data.strain_radius))
-            self.radius_spin.blockSignals(False)
-
-        self._set_controls_enabled(True)
-        self.verify_btn.setEnabled(data.has_strains)
-
-        self.frame_idx = 0
-        self.show_frame(0)
+        self.slots[slot] = data  # replaces any previous file in this slot
+        self.frame_idxs[slot] = 0
+        self.active = slot
+        self._after_slots_changed()
         return True
 
     def on_frame_changed(self, idx: int) -> None:
         if self.data is not None and idx >= 0:
+            self.frame_idxs[self.active] = idx
             self.show_frame(idx)
 
     def show_frame(self, idx: int) -> None:
-        self.frame_idx = idx
-        frame = self.frame
-        self.meta_labels["Valid ROI points"].setText(str(int(frame.roi.sum())))
+        self.frame_idxs[self.active] = idx
+        self.meta_labels["Valid ROI points"].setText(str(int(self.frame.roi.sum())))
         self.recalculate()
